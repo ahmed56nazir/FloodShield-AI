@@ -7,3 +7,4 @@ argon2-cffi
 python-dotenv
 pytest
 httpx
+requests>=2.31.0
