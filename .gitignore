@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+
+# Virtual environment
+.venv/
+venv/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# IDE
+.vscode/
+
+# Logs
+*.log
+
+# Database
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite3
+
+# Cache
+.pytest_cache/
+.streamlit/secrets.toml
