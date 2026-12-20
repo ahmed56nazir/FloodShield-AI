@@ -1,0 +1,34 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: floodshield-backend
+    ports:
+      - "8000:8000"
+    environment:
+      APP_ENV: production
+      FLOODSHIELD_DB_PATH: /data/floodshield.db
+      CORS_ORIGINS: http://localhost:8501,http://127.0.0.1:8501
+      SESSION_TTL_MINUTES: "480"
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-llama-3.1-8b-instant}
+    volumes:
+      - floodshield_data:/data
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+    container_name: floodshield-frontend
+    ports:
+      - "8501:8501"
+    environment:
+      FLOODSHIELD_API_URL: http://backend:8000
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+volumes:
+  floodshield_data:
