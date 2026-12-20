@@ -1,0 +1,563 @@
+---
+title: "Pakistan Flood Dataset (2022–2025)"
+subtitle: "Analysis Script"
+author: "Abdullah Umer"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    theme: flatly
+    highlight: tango
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width  = 14,
+  fig.height = 11,
+  dpi        = 150
+)
+```
+
+---
+
+## Overview
+
+This script produces statistical and figure outputs. Please ensure you have the two deposited GeoPackage files
+(`districts_flood_analysis.gpkg` and `tehsils_flood_analysis.gpkg`) in the same directory as this `.Rmd` file. 
+
+```{r packages}
+required_pkgs <- c(
+  "sf", "dplyr", "tidyr", "ggplot2", "patchwork", "cowplot",
+  "spdep", "viridis", "scales", "stringr", "purrr", "tibble",
+  "forcats", "psychometric"
+)
+
+to_install <- required_pkgs[!required_pkgs %in% installed.packages()[, "Package"]]
+if (length(to_install) > 0) {
+  install.packages(to_install, repos = "https://cloud.r-project.org", quiet = TRUE)
+}
+
+invisible(lapply(required_pkgs, library, character.only = TRUE))
+```
+
+---
+
+By default the script looks in the same directory as this `.Rmd` file (`"."`). 
+Change these if your files are located elsewhere.
+
+```{r config}
+districts_gpkg <- file.path(".", "districts_flood_analysis.gpkg")
+tehsils_gpkg   <- file.path(".", "tehsils_flood_analysis.gpkg")
+
+# Years covered by the dataset
+years_processed <- c("2022", "2023", "2024", "2025")
+```
+
+---
+
+Preprocessing.
+
+```{r load-data}
+districts_combined <- st_read(districts_gpkg, quiet = TRUE)
+tehsils_combined   <- st_read(tehsils_gpkg,   quiet = TRUE)
+
+hotspot_levels <- c("Hot Spot (99%)", "Hot Spot (95%)", "Not Significant",
+                    "Cold Spot (95%)", "Cold Spot (99%)")
+lisa_levels    <- c("High-High", "Low-Low", "High-Low", "Low-High", "Not Significant")
+
+districts_combined$hotspot   <- factor(districts_combined$hotspot,   levels = hotspot_levels)
+districts_combined$lisa_quad <- factor(districts_combined$lisa_quad, levels = lisa_levels)
+
+tehsils_combined$hotspot   <- factor(tehsils_combined$hotspot,   levels = hotspot_levels)
+tehsils_combined$lisa_quad <- factor(tehsils_combined$lisa_quad, levels = lisa_levels)
+
+districts_combined$year <- as.character(districts_combined$year)
+tehsils_combined$year   <- as.character(tehsils_combined$year)
+
+districts_df <- st_drop_geometry(districts_combined)
+tehsils_df   <- st_drop_geometry(tehsils_combined)
+
+cat("Districts loaded:", nrow(districts_combined), "rows /",
+    length(unique(districts_combined$district_code)), "unique districts\n")
+cat("Tehsils loaded:  ", nrow(tehsils_combined),   "rows /",
+    length(unique(tehsils_combined$tehsil_code)),   "unique tehsils\n")
+```
+
+---
+
+Outlines. 
+
+```{r province-outlines}
+geom_col <- attr(districts_combined, "sf_column") 
+ 
+provinces_outline <- districts_combined %>%
+  filter(year == "2022") %>%
+  group_by(province_name) %>%
+  summarise(across(all_of(geom_col), st_union), .groups = "drop") %>%
+  st_make_valid()
+
+```
+
+---
+
+Global Moran's I. The spatial weights use queen contiguity with row 
+standardisation.
+
+```{r morans-i}
+compute_moran <- function(sf_data, value_col) {
+  results <- purrr::map_dfr(years_processed, function(yr) {
+    sub <- sf_data[sf_data$year == yr, ]
+    sub <- sub[!is.na(sub$area_km2) & sub$area_km2 > 0, ]
+    if (var(sub[[value_col]], na.rm = TRUE) == 0 || nrow(sub) <= 3) {
+      return(data.frame(year = yr, moran_I = NA_real_, p_value = NA_real_))
+    }
+    nb  <- poly2nb(sub, queen = TRUE)
+    lw  <- nb2listw(nb, style = "W", zero.policy = TRUE)
+    res <- moran.test(sub[[value_col]], lw, zero.policy = TRUE)
+    data.frame(
+      year    = yr,
+      moran_I = round(res$estimate["Moran I statistic"], 4),
+      p_value = round(res$p.value, 6)
+    )
+  })
+  results
+}
+
+moran_districts <- compute_moran(districts_combined, "pct_flooded")
+moran_tehsils   <- compute_moran(tehsils_combined,   "pct_flooded")
+
+cat("Global Moran's I — Districts\n"); print(moran_districts)
+cat("\nGlobal Moran's I — Tehsils\n");  print(moran_tehsils)
+```
+
+---
+
+Statistical tests for Table 1. 
+
+```{r stat-helpers}
+format_pval <- function(p) {
+  if (is.na(p)) return("N/A")
+  ifelse(p < 0.001, "<0.001", sprintf("%.3f", round(p, 3)))
+}
+
+friedman_area <- function(data, unit_col, year_col = "year", value_col = "pct_flooded") {
+  units <- unique(data[[unit_col]])
+  mat   <- matrix(NA, nrow = length(units), ncol = length(years_processed),
+                  dimnames = list(units, years_processed))
+  for (i in seq_len(nrow(data))) {
+    u <- data[[unit_col]][i]
+    y <- as.character(data[[year_col]][i])
+    if (y %in% years_processed) mat[u, y] <- as.numeric(data[[value_col]][i])
+  }
+  mat[is.na(mat)] <- 0
+  if (nrow(mat) < 3) return(NA_real_)
+  res <- tryCatch(friedman.test(mat), error = function(e) NULL)
+  if (is.null(res)) NA_real_ else res$p.value
+}
+
+cochran_q_test <- function(data, unit_col, year_col = "year", indicator_col) {
+  data$binary_val <- if (indicator_col == "flooded_km2") {
+    as.numeric(data$flooded_km2 > 0)
+  } else if (indicator_col == "hotspot") {
+    as.numeric(data$hotspot %in% c("Hot Spot (95%)", "Hot Spot (99%)"))
+  } else if (indicator_col == "lisa_quad") {
+    as.numeric(data$lisa_quad != "Not Significant")
+  } else {
+    rep(NA_real_, nrow(data))
+  }
+  data$binary_val[is.na(data$binary_val)] <- 0
+
+  units <- unique(data[[unit_col]])
+  mat   <- matrix(0, nrow = length(units), ncol = length(years_processed),
+                  dimnames = list(units, years_processed))
+  for (i in seq_len(nrow(data))) {
+    u <- data[[unit_col]][i]
+    y <- as.character(data[[year_col]][i])
+    if (y %in% years_processed) mat[u, y] <- data$binary_val[i]
+  }
+
+  k <- ncol(mat)
+  n <- nrow(mat)
+  row_sums <- rowSums(mat)
+  col_sums <- colSums(mat)
+  total    <- sum(mat)
+
+  if (total == 0 || total == n * k) return(NA_real_)
+
+  Q <- (k * (k - 1) * sum((col_sums - total / k)^2)) /
+       (k * total - sum(row_sums^2))
+
+  pchisq(Q, df = k - 1, lower.tail = FALSE)
+}
+```
+
+National-level tests. 
+
+```{r national-tests}
+friedman_pakistan    <- friedman_area(districts_df,   "district_code")
+cochran_affected_pak <- cochran_q_test(districts_df,  "district_code", indicator_col = "flooded_km2")
+cochran_gi_pak       <- cochran_q_test(districts_df,  "district_code", indicator_col = "hotspot")
+
+cat("Pakistan — Friedman (flooded area):", format_pval(friedman_pakistan), "\n")
+cat("Pakistan — Cochran Q (districts affected):", format_pval(cochran_affected_pak), "\n")
+cat("Pakistan — Cochran Q (Gi* hotspots):", format_pval(cochran_gi_pak), "\n")
+```
+
+Province-level tests. 
+
+```{r province-tests}
+province_pvals <- purrr::map_dfr(unique(districts_df$province_name), function(prov) {
+  pd <- districts_df %>% filter(province_name == prov)
+  pt <- tehsils_df   %>% filter(province_name == prov)
+  data.frame(
+    province        = prov,
+    friedman_area   = friedman_area(pd,   "district_code"),
+    dist_affected   = cochran_q_test(pd,  "district_code", indicator_col = "flooded_km2"),
+    dist_gi         = cochran_q_test(pd,  "district_code", indicator_col = "hotspot"),
+    teh_affected    = cochran_q_test(pt,  "tehsil_code",   indicator_col = "flooded_km2"),
+    teh_gi          = cochran_q_test(pt,  "tehsil_code",   indicator_col = "hotspot")
+  )
+})
+
+print(province_pvals)
+```
+
+---
+
+Table 1. 
+
+```{r table1}
+
+province_stats <- districts_df %>%
+  group_by(province_name, year) %>%
+  summarise(
+    total_flooded_km2  = sum(flooded_km2),
+    pct_flooded        = round(sum(flooded_km2) / sum(area_km2) * 100, 1),
+    districts_affected = sum(flooded_km2 > 0),
+    districts_gi       = sum(hotspot %in% c("Hot Spot (95%)", "Hot Spot (99%)")),
+    n_districts        = n(),
+    .groups = "drop"
+  ) %>%
+  rename(flooded_km2 = total_flooded_km2)
+
+
+tehsil_province_stats <- tehsils_df %>%
+  group_by(province_name, year) %>%
+  summarise(
+    tehsils_affected = sum(flooded_km2 > 0),
+    tehsils_gi       = sum(hotspot %in% c("Hot Spot (95%)", "Hot Spot (99%)")),
+    n_tehsils        = n(),
+    .groups = "drop"
+  )
+
+province_full <- province_stats %>%
+  left_join(tehsil_province_stats, by = c("province_name", "year"))
+
+
+pakistan_districts <- districts_df %>%
+  group_by(year) %>%
+  summarise(
+    total_flooded_km2  = sum(flooded_km2),
+    pct_flooded        = round(sum(flooded_km2) / sum(area_km2) * 100, 1),
+    districts_affected = sum(flooded_km2 > 0),
+    districts_gi       = sum(hotspot %in% c("Hot Spot (95%)", "Hot Spot (99%)")),
+    n_districts        = n(),
+    .groups = "drop"
+  ) %>%
+  rename(flooded_km2 = total_flooded_km2)
+
+pakistan_tehsils <- tehsils_df %>%
+  group_by(year) %>%
+  summarise(
+    tehsils_affected = sum(flooded_km2 > 0),
+    tehsils_gi       = sum(hotspot %in% c("Hot Spot (95%)", "Hot Spot (99%)")),
+    n_tehsils        = n(),
+    .groups = "drop"
+  )
+
+pakistan_full <- pakistan_districts %>%
+  left_join(pakistan_tehsils, by = "year")
+
+
+build_table1 <- function() {
+  rows <- list()
+
+  rows[["pak_header"]] <- data.frame(
+    Region = "Pakistan", Level = "", Year = "",
+    Flooded_km2 = "", Pct_flooded = "",
+    Affected_n = "", Affected_pct = "",
+    Gi_n = "", Gi_pct = "",
+    p_flooded_area = format_pval(friedman_pakistan),
+    p_affected     = format_pval(cochran_affected_pak),
+    p_gi           = format_pval(cochran_gi_pak)
+  )
+
+  for (yr in years_processed) {
+    pk <- pakistan_full[pakistan_full$year == yr, ]
+    rows[[paste0("pak_d_", yr)]] <- data.frame(
+      Region = "", Level = "District", Year = yr,
+      Flooded_km2  = sprintf("%.0f", pk$flooded_km2),
+      Pct_flooded  = sprintf("(%.1f%%)", pk$pct_flooded),
+      Affected_n   = sprintf("%d", pk$districts_affected),
+      Affected_pct = sprintf("(%.1f%%)", pk$districts_affected / pk$n_districts * 100),
+      Gi_n         = sprintf("%d", pk$districts_gi),
+      Gi_pct       = sprintf("(%.1f%%)", pk$districts_gi / pk$n_districts * 100),
+      p_flooded_area = "", p_affected = "", p_gi = ""
+    )
+    rows[[paste0("pak_t_", yr)]] <- data.frame(
+      Region = "", Level = "Tehsil", Year = yr,
+      Flooded_km2  = "",
+      Pct_flooded  = "",
+      Affected_n   = sprintf("%d", pk$tehsils_affected),
+      Affected_pct = sprintf("(%.1f%%)", pk$tehsils_affected / pk$n_tehsils * 100),
+      Gi_n         = sprintf("%d", pk$tehsils_gi),
+      Gi_pct       = sprintf("(%.1f%%)", pk$tehsils_gi / pk$n_tehsils * 100),
+      p_flooded_area = "", p_affected = "", p_gi = ""
+    )
+  }
+
+  for (prov in sort(unique(province_full$province_name))) {
+    pv <- province_pvals %>% filter(province == prov)
+    prov_data <- province_full %>% filter(province_name == prov)
+
+    rows[[paste0("prov_", prov, "_hdr")]] <- data.frame(
+      Region = prov, Level = "", Year = "",
+      Flooded_km2 = "", Pct_flooded = "",
+      Affected_n = "", Affected_pct = "",
+      Gi_n = "", Gi_pct = "",
+      p_flooded_area = format_pval(pv$friedman_area),
+      p_affected     = format_pval(pv$dist_affected),
+      p_gi           = format_pval(pv$dist_gi)
+    )
+
+    for (yr in years_processed) {
+      pr <- prov_data[prov_data$year == yr, ]
+      rows[[paste0(prov, "_d_", yr)]] <- data.frame(
+        Region = "", Level = "District", Year = yr,
+        Flooded_km2  = sprintf("%.0f", pr$flooded_km2),
+        Pct_flooded  = sprintf("(%.1f%%)", pr$pct_flooded),
+        Affected_n   = sprintf("%d", pr$districts_affected),
+        Affected_pct = sprintf("(%.1f%%)", pr$districts_affected / pr$n_districts * 100),
+        Gi_n         = sprintf("%d", pr$districts_gi),
+        Gi_pct       = sprintf("(%.1f%%)", pr$districts_gi / pr$n_districts * 100),
+        p_flooded_area = "", p_affected = "", p_gi = ""
+      )
+      rows[[paste0(prov, "_t_", yr)]] <- data.frame(
+        Region = "", Level = "Tehsil", Year = yr,
+        Flooded_km2 = "", Pct_flooded = "",
+        Affected_n   = sprintf("%d", pr$tehsils_affected),
+        Affected_pct = sprintf("(%.1f%%)", pr$tehsils_affected / pr$n_tehsils * 100),
+        Gi_n         = sprintf("%d", pr$tehsils_gi),
+        Gi_pct       = sprintf("(%.1f%%)", pr$tehsils_gi / pr$n_tehsils * 100),
+        p_flooded_area = "", p_affected = "", p_gi = ""
+      )
+    }
+  }
+
+  bind_rows(rows)
+}
+
+table1_data <- build_table1()
+out_dir <- "."   # change to desired output directory
+write.csv(table1_data, "Table1_MultiResolution.csv", row.names = FALSE, na = "")
+
+# Check: 
+head(table1_data, 12)
+```
+
+---
+
+Map theme. 
+
+```{r map-theme}
+theme_map <- function() {
+  theme_void() +
+    theme(
+      plot.title       = element_text(face = "bold", size = 14, hjust = 0.5,
+                                      margin = margin(b = 5)),
+      legend.position  = "bottom",
+      legend.title     = element_text(size = 10, face = "bold", hjust = 0.5),
+      legend.text      = element_text(size = 9),
+      legend.key.width = unit(1.2, "cm"),
+      legend.key.height = unit(0.4, "cm"),
+      legend.margin    = margin(t = 5, b = 5),
+      plot.margin      = margin(5, 5, 5, 5),
+      plot.background  = element_rect(fill = "white", colour = NA),
+      panel.background = element_rect(fill = "white", colour = NA)
+    )
+}
+```
+
+---
+
+Figures. 
+
+```{r choropleth}
+max_pct_district <- max(districts_df$pct_flooded, na.rm = TRUE)
+max_pct_tehsil   <- max(tehsils_df$pct_flooded,   na.rm = TRUE)
+
+make_choropleth_figure <- function(data, level_name, max_pct) {
+  plots <- lapply(years_processed, function(yr) {
+    ggplot(data[data$year == yr, ]) +
+      geom_sf(aes(fill = pct_flooded), colour = "#c8c8c8", linewidth = 0.08) +
+      geom_sf(data = provinces_outline, fill = NA, colour = "#2e2e2e", linewidth = 0.36) +
+      scale_fill_viridis_c(
+        option = "inferno", direction = -1,
+        limits = c(0, max_pct),
+        name   = "% area flooded",
+        labels = label_number(suffix = "%")
+      ) +
+      labs(title = yr) + theme_map() + theme(legend.position = "none")
+  })
+  names(plots) <- years_processed
+
+  shared_legend <- cowplot::get_legend(
+    ggplot(data[data$year == years_processed[1], ]) +
+      geom_sf(aes(fill = pct_flooded)) +
+      scale_fill_viridis_c(
+        option = "inferno", direction = -1,
+        limits = c(0, max_pct),
+        name   = "% Area Flooded",
+        labels = label_number(suffix = "%"),
+        guide  = guide_colorbar(title.position = "top", barwidth = 15, barheight = 0.6)
+      ) +
+      theme_map()
+  )
+
+  grid  <- plot_grid(plots[["2022"]], plots[["2023"]],
+                     plots[["2024"]], plots[["2025"]], ncol = 2, nrow = 2)
+  title <- ggdraw() + draw_label(
+    paste("Flood-Affected Area by", level_name, "Pakistan 2022–2025"),
+    fontface = "bold", size = 18, hjust = 0.5
+  )
+  plot_grid(title, grid, shared_legend, ncol = 1, rel_heights = c(0.08, 1, 0.10))
+}
+
+fig1 <- make_choropleth_figure(districts_combined, "District", max_pct_district)
+ggsave("Figure1_District_Choropleth.png", fig1, width = 14, height = 11, dpi = 300, bg = "white")
+ggsave("Figure1_District_Choropleth.pdf", fig1, width = 14, height = 11, bg = "white")
+
+fig4 <- make_choropleth_figure(tehsils_combined, "Tehsil", max_pct_tehsil)
+ggsave("Figure4_Tehsil_Choropleth.png", fig4, width = 14, height = 11, dpi = 300, bg = "white")
+ggsave("Figure4_Tehsil_Choropleth.pdf", fig4, width = 14, height = 11, bg = "white")
+
+fig1
+```
+
+```{r choropleth-tehsil, echo=FALSE}
+fig4
+```
+
+```{r gistar}
+hotspot_pal <- c(
+  "Hot Spot (99%)"  = "#7b0000",
+  "Hot Spot (95%)"  = "#c0392b",
+  "Not Significant" = "#e0e0e0",
+  "Cold Spot (95%)" = "#2980b9",
+  "Cold Spot (99%)" = "#154360"
+)
+
+make_gi_figure <- function(data, level_name) {
+  plots <- lapply(years_processed, function(yr) {
+    ggplot(data[data$year == yr, ]) +
+      geom_sf(aes(fill = hotspot), colour = "#c8c8c8", linewidth = 0.08) +
+      geom_sf(data = provinces_outline, fill = NA, colour = "#2e2e2e", linewidth = 0.36) +
+      scale_fill_manual(values = hotspot_pal, name = "Getis-Ord Gi*", drop = FALSE) +
+      labs(title = yr) + theme_map() + theme(legend.position = "none")
+  })
+  names(plots) <- years_processed
+
+  shared_legend <- cowplot::get_legend(
+    ggplot(data[data$year == years_processed[1], ]) +
+      geom_sf(aes(fill = hotspot)) +
+      scale_fill_manual(
+        values = hotspot_pal, name = "Getis-Ord Gi*",
+        guide  = guide_legend(title.position = "top", nrow = 1)
+      ) +
+      theme_map()
+  )
+
+  grid  <- plot_grid(plots[["2022"]], plots[["2023"]],
+                     plots[["2024"]], plots[["2025"]], ncol = 2, nrow = 2)
+  title <- ggdraw() + draw_label(
+    paste("Spatial Flood Hotspots (Getis-Ord Gi*),", level_name, "Level, Pakistan 2022–2025"),
+    fontface = "bold", size = 18, hjust = 0.5
+  )
+  plot_grid(title, grid, shared_legend, ncol = 1, rel_heights = c(0.08, 1, 0.10))
+}
+
+fig2 <- make_gi_figure(districts_combined, "District")
+ggsave("Figure2_District_GiStar.png", fig2, width = 14, height = 11, dpi = 300, bg = "white")
+ggsave("Figure2_District_GiStar.pdf", fig2, width = 14, height = 11, bg = "white")
+
+fig5 <- make_gi_figure(tehsils_combined, "Tehsil")
+ggsave("Figure5_Tehsil_GiStar.png", fig5, width = 14, height = 11, dpi = 300, bg = "white")
+ggsave("Figure5_Tehsil_GiStar.pdf", fig5, width = 14, height = 11, bg = "white")
+
+fig2
+```
+
+```{r gistar-tehsil, echo=FALSE}
+fig5
+```
+
+```{r lisa}
+lisa_pal <- c(
+  "High-High"       = "#c0392b",
+  "Low-Low"         = "#2980b9",
+  "High-Low"        = "#e67e22",
+  "Low-High"        = "#8e44ad",
+  "Not Significant" = "#e0e0e0"
+)
+
+make_lisa_figure <- function(data, level_name) {
+  plots <- lapply(years_processed, function(yr) {
+    ggplot(data[data$year == yr, ]) +
+      geom_sf(aes(fill = lisa_quad), colour = "#c8c8c8", linewidth = 0.08) +
+      geom_sf(data = provinces_outline, fill = NA, colour = "#2e2e2e", linewidth = 0.36) +
+      scale_fill_manual(values = lisa_pal, name = "LISA Cluster Type", drop = FALSE) +
+      labs(title = yr) + theme_map() + theme(legend.position = "none")
+  })
+  names(plots) <- years_processed
+
+  shared_legend <- cowplot::get_legend(
+    ggplot(data[data$year == years_processed[1], ]) +
+      geom_sf(aes(fill = lisa_quad)) +
+      scale_fill_manual(
+        values = lisa_pal, name = "LISA Cluster Type",
+        guide  = guide_legend(title.position = "top", nrow = 2)
+      ) +
+      theme_map()
+  )
+
+  grid  <- plot_grid(plots[["2022"]], plots[["2023"]],
+                     plots[["2024"]], plots[["2025"]], ncol = 2, nrow = 2)
+  title <- ggdraw() + draw_label(
+    paste("Local Spatial Autocorrelation (LISA),", level_name, "Level, Pakistan 2022–2025"),
+    fontface = "bold", size = 18, hjust = 0.5
+  )
+  plot_grid(title, grid, shared_legend, ncol = 1, rel_heights = c(0.08, 1, 0.15))
+}
+
+fig3 <- make_lisa_figure(districts_combined, "District")
+ggsave("Figure3_District_LISA.png", fig3, width = 14, height = 11, dpi = 300, bg = "white")
+ggsave("Figure3_District_LISA.pdf", fig3, width = 14, height = 11, bg = "white")
+
+fig6 <- make_lisa_figure(tehsils_combined, "Tehsil")
+ggsave("Figure6_Tehsil_LISA.png", fig6, width = 14, height = 11, dpi = 300, bg = "white")
+ggsave("Figure6_Tehsil_LISA.pdf", fig6, width = 14, height = 11, bg = "white")
+
+fig3
+```
+
+```{r lisa-tehsil, echo=FALSE}
+fig6
+```
+
+---
